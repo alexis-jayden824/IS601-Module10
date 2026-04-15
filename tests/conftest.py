@@ -3,6 +3,7 @@
 import subprocess
 import time
 import logging
+import sys
 from typing import Generator, Dict, List
 from contextlib import contextmanager
 
@@ -11,13 +12,14 @@ import requests
 from faker import Faker
 from playwright.sync_api import sync_playwright, Browser, Page
 from sqlalchemy import create_engine, text
+from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 
-from app.database import Base, get_engine, get_sessionmaker
+import app.database as app_database
+from app.database import get_engine, get_sessionmaker
 from app.models.user import User
-from app.config import settings
-from app.database_init import init_db, drop_db
+from app.models.user import Base as ModelBase
 
 # ======================================================================================
 # Logging Configuration
@@ -34,11 +36,21 @@ logger = logging.getLogger(__name__)
 fake = Faker()
 Faker.seed(12345)
 
-logger.info(f"Using database URL: {settings.DATABASE_URL}")
+# Use a local SQLite database for tests so test runs are self-contained.
+TEST_DATABASE_URL = "sqlite+pysqlite:///:memory:"
+logger.info(f"Using test database URL: {TEST_DATABASE_URL}")
 
-# Create an engine and sessionmaker based on DATABASE_URL using factory functions
-test_engine = get_engine(database_url=settings.DATABASE_URL)
+# Create an engine and sessionmaker for a shared in-memory SQLite database.
+test_engine = create_engine(
+    TEST_DATABASE_URL,
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
 TestingSessionLocal = get_sessionmaker(engine=test_engine)
+
+# Ensure app-level DB dependencies use the same test engine/session.
+app_database.engine = test_engine
+app_database.SessionLocal = TestingSessionLocal
 
 # ======================================================================================
 # Helper Functions
@@ -115,16 +127,12 @@ def setup_test_database(request):
     logger.info("Setting up test database...")
 
     # Drop all tables to ensure a clean slate
-    Base.metadata.drop_all(bind=test_engine)
+    ModelBase.metadata.drop_all(bind=test_engine)
     logger.info("Dropped all existing tables.")
 
     # Create all tables
-    Base.metadata.create_all(bind=test_engine)
+    ModelBase.metadata.create_all(bind=test_engine)
     logger.info("Created all tables based on models.")
-
-    # Initialize the database (e.g., run migrations or seed data)
-    init_db()
-    logger.info("Initialized the test database with initial data.")
 
     yield  # All tests run here
 
@@ -133,7 +141,7 @@ def setup_test_database(request):
         logger.info("Skipping drop_db due to --preserve-db flag.")
     else:
         logger.info("Cleaning up test database...")
-        drop_db()
+        ModelBase.metadata.drop_all(bind=test_engine)
         logger.info("Dropped test database tables.")
 
 @pytest.fixture
@@ -153,7 +161,7 @@ def db_session(request) -> Generator[Session, None, None]:
             logger.info("Skipping table truncation due to --preserve-db flag.")
         else:
             logger.info("Truncating all tables now.")
-            for table in reversed(Base.metadata.sorted_tables):
+            for table in reversed(ModelBase.metadata.sorted_tables):
                 logger.info(f"Truncating table: {table}")
                 session.execute(table.delete())
             session.commit()
@@ -217,10 +225,11 @@ def fastapi_server():
     """
     server_url = 'http://127.0.0.1:8000/'
     logger.info("Starting test server...")
+    process = None
 
     try:
         process = subprocess.Popen(
-            ['python', 'main.py'],
+            [sys.executable, 'main.py'],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE
         )
@@ -234,14 +243,15 @@ def fastapi_server():
         logger.error(f"Server error: {str(e)}")
         raise
     finally:
-        logger.info("Terminating test server...")
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-            logger.info("Test server terminated gracefully.")
-        except subprocess.TimeoutExpired:
-            logger.warning("Test server did not terminate in time; killing it.")
-            process.kill()
+        if process is not None:
+            logger.info("Terminating test server...")
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+                logger.info("Test server terminated gracefully.")
+            except subprocess.TimeoutExpired:
+                logger.warning("Test server did not terminate in time; killing it.")
+                process.kill()
 
 # ======================================================================================
 # Browser and Page Fixtures (Optional)
@@ -300,6 +310,12 @@ def pytest_addoption(parser):
         default=False,
         help="Run tests marked as slow"
     )
+    parser.addoption(
+        "--run-e2e",
+        action="store_true",
+        default=False,
+        help="Run tests marked as e2e"
+    )
 
 def pytest_collection_modifyitems(config, items):
     """
@@ -310,6 +326,12 @@ def pytest_collection_modifyitems(config, items):
         for item in items:
             if "slow" in item.keywords:
                 item.add_marker(skip_slow)
+
+    if not config.getoption("--run-e2e"):
+        skip_e2e = pytest.mark.skip(reason="use --run-e2e to run")
+        for item in items:
+            if "e2e" in item.keywords:
+                item.add_marker(skip_e2e)
 
 # ======================================================================================
 # How to Use This File

@@ -1,10 +1,18 @@
 from typing import Optional
 from uuid import UUID
 from datetime import datetime
-from pydantic import BaseModel, EmailStr, ConfigDict
+from pydantic import BaseModel, EmailStr, ConfigDict, Field
 
-class UserResponse(BaseModel):
-    """Schema for user response data"""
+
+class UserCreate(BaseModel):
+    """Schema for incoming user creation payloads."""
+    username: str = Field(min_length=3, max_length=50)
+    email: EmailStr
+    password: str = Field(min_length=6, max_length=128)
+
+
+class UserRead(BaseModel):
+    """Schema for user responses that never expose password_hash."""
     id: UUID
     username: str
     email: EmailStr
@@ -15,14 +23,19 @@ class UserResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
 
-    model_config = ConfigDict(from_attributes=True)  # Enable mapping from ORM objects
+    model_config = ConfigDict(from_attributes=True)
+
+
+class UserResponse(UserRead):
+    """Backward-compatible alias for older callers."""
+    pass
 
 
 class Token(BaseModel):
     """Schema for authentication token response"""
     access_token: str
     token_type: str = "bearer"
-    user: UserResponse
+    user: UserRead
 
     model_config = ConfigDict(
         json_schema_extra={

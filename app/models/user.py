@@ -11,8 +11,7 @@ from passlib.context import CryptContext
 from jose import JWTError, jwt
 from pydantic import ValidationError
 
-from app.schemas.base import UserCreate
-from app.schemas.user import UserResponse, Token
+from app.schemas.user import UserCreate, UserRead, Token
 
 Base = declarative_base()
 
@@ -31,12 +30,27 @@ class User(Base):
     last_name = Column(String(50), nullable=False)
     email = Column(String(120), unique=True, nullable=False)
     username = Column(String(50), unique=True, nullable=False)
-    password = Column(String(255), nullable=False)
+    password_hash = Column(String(255), nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     is_verified = Column(Boolean, default=False, nullable=False)
     last_login = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    def __init__(self, **kwargs):
+        # Backward compatibility: allow callers/tests to pass password=...
+        if "password" in kwargs and "password_hash" not in kwargs:
+            kwargs["password_hash"] = kwargs.pop("password")
+        super().__init__(**kwargs)
+
+    @property
+    def password(self) -> str:
+        # Expose a compatibility alias for existing callers.
+        return self.password_hash
+
+    @password.setter
+    def password(self, value: str) -> None:
+        self.password_hash = value
 
     def __repr__(self):
         return f"<User(name={self.first_name} {self.last_name}, email={self.email})>"
@@ -46,9 +60,14 @@ class User(Base):
         """Hash a password using bcrypt."""
         return pwd_context.hash(password)
 
+    @staticmethod
+    def verify_password_hash(plain_password: str, hashed_password: str) -> bool:
+        """Verify a plain password against a stored hash."""
+        return pwd_context.verify(plain_password, hashed_password)
+
     def verify_password(self, plain_password: str) -> bool:
         """Verify a plain password against the hashed password."""
-        return pwd_context.verify(plain_password, self.password)
+        return self.verify_password_hash(plain_password, self.password_hash)
 
     @staticmethod
     def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
@@ -91,11 +110,11 @@ class User(Base):
             
             # Create new user instance
             new_user = cls(
-                first_name=user_create.first_name,
-                last_name=user_create.last_name,
+                first_name=user_data.get("first_name", user_create.username),
+                last_name=user_data.get("last_name", "User"),
                 email=user_create.email,
                 username=user_create.username,
-                password=cls.hash_password(user_create.password),
+                password_hash=cls.hash_password(user_create.password),
                 is_active=True,
                 is_verified=False
             )
@@ -123,7 +142,7 @@ class User(Base):
         db.commit()
 
         # Create token response using Pydantic models
-        user_response = UserResponse.model_validate(user)
+        user_response = UserRead.model_validate(user)
         token_response = Token(
             access_token=cls.create_access_token({"sub": str(user.id)}),
             token_type="bearer",
